@@ -54,8 +54,9 @@ def _make_bundle(tmp: Path) -> Path:
         (scripts / "lib" / p.name).write_text(p.read_text())
     (scripts / "runtime" / "history.py").write_text(
         (ROOT / "hosting" / "local" / "history.py").read_text())
-    for kind, name in (("board", "github"), ("publishing", "s3"), ("publishing", "disk"), ("codehost", "github")):
-        (scripts / "integrations" / kind / f"{name}.py").write_text(
+    for kind, name in (("board", "github"), ("publishing", "s3"), ("publishing", "disk"),
+                       ("publishing", "gitlab-pages"), ("codehost", "github")):
+        (scripts / "integrations" / kind / f"{name.replace('-', '_')}.py").write_text(
             (ROOT / "integrations" / kind / name / "client.py").read_text())
     for kind in ("board", "publishing", "codehost", "notifications"):
         (scripts / "integrations" / kind / "interface.py").write_text(
@@ -204,6 +205,114 @@ class PublishingClientTest(_Fixture):
         with self.assertRaises(ValueError):
             c.put_asset("../escape.txt", b"x", "text/plain")
 
+
+
+class GitLabPagesPublishingTest(_Fixture):
+    """The GitLab Pages client against a local bare repository standing in for the project."""
+
+    def setUp(self):
+        super().setUp()
+        import subprocess
+        self.remote = Path(self._tmp.name) / "project.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.remote)], check=True)
+
+    def _client(self, name="a", **kw):
+        import gitlab_pages
+        return gitlab_pages.GitLabPagesPublishing(
+            remote=str(self.remote), base_url="https://ns.gitlab.io/proj/",
+            work_dir=str(Path(self._tmp.name) / f"work-{name}"), **kw)
+
+    def _tree(self, ref="pages"):
+        import subprocess
+        out = subprocess.run(["git", "--git-dir", str(self.remote), "ls-tree", "-r", "--name-only", ref],
+                             capture_output=True, text=True, check=True).stdout
+        return out.split()
+
+    def _count(self, ref="pages"):
+        import subprocess
+        return int(subprocess.run(["git", "--git-dir", str(self.remote), "rev-list", "--count", ref],
+                                  capture_output=True, text=True, check=True).stdout)
+
+    def test_the_first_write_creates_the_branch_with_the_deploy_job(self):
+        c = self._client()
+        self.assertEqual(c.get_page("a.html"), (None, None))
+        v = c.put_page("items/1/spec.html", b"<p>one</p>", create_only=True)
+        self.assertEqual(self._tree(), [".gitlab-ci.yml", "site/items/1/spec.html"])
+        self.assertEqual(c.get_page("items/1/spec.html"), (b"<p>one</p>", v))
+        self.assertEqual(c.url("items/1/spec.html"), "https://ns.gitlab.io/proj/items/1/spec.html")
+
+    def test_the_shipped_ci_file_matches_the_one_the_client_seeds(self):
+        import gitlab_pages
+        shipped = (ROOT / "integrations" / "publishing" / "gitlab-pages" / ".gitlab-ci.yml").read_text()
+        self.assertEqual(gitlab_pages.CI_TEMPLATE, shipped)
+        self.assertIn("pages:\n    publish: site", shipped)
+        self.assertIn('== "other"', self._client(branch="other")._ci_text())
+
+    def test_writes_are_conditional_across_clones(self):
+        a, b = self._client("a"), self._client("b")
+        v1 = a.put_page("p.html", b"one", create_only=True)
+        import gitlab_pages
+        with self.assertRaises(gitlab_pages.Conflict):
+            b.put_page("p.html", b"other", create_only=True)
+        v2 = b.put_page("p.html", b"two", expected=v1)
+        with self.assertRaises(gitlab_pages.Conflict):
+            a.put_page("p.html", b"three", expected=v1)
+        self.assertEqual(a.get_page("p.html"), (b"two", v2))
+
+    def test_a_push_that_loses_a_race_for_another_key_is_retried(self):
+        a, b = self._client("a"), self._client("b")
+        a.put_page("x.html", b"x", create_only=True)
+        b.get_page("x.html")                       # b's clone is now behind after a writes again
+        a.put_page("y.html", b"y", create_only=True)
+        b.put_page("z.html", b"z", create_only=True)
+        self.assertEqual(sorted(self._tree()), [".gitlab-ci.yml", "site/x.html", "site/y.html", "site/z.html"])
+
+    def test_assets_and_keys_outside_the_site_are_handled(self):
+        c = self._client()
+        self.assertEqual(c.put_asset("i/a.png", b"\x89PNG", "image/png"), "https://ns.gitlab.io/proj/i/a.png")
+        for bad in ("../escape.txt", "../../x"):
+            with self.assertRaises(ValueError):
+                c.put_asset(bad, b"x", "text/plain")
+
+    def test_cleanup_removes_prefixes_and_squashes_history(self):
+        c = self._client()
+        for i in range(3):
+            c.put_page(f"discover/old/{i}.html", b"x")
+        c.put_page("keep.html", b"k")
+        self.assertEqual(sorted(c.delete_prefix("discover/old/")),
+                         [f"discover/old/{i}.html" for i in range(3)])
+        self.assertEqual(c.delete_prefix("discover/old/"), [])
+        self.assertEqual(self._tree(), [".gitlab-ci.yml", "site/keep.html"])
+        self.assertGreater(self._count(), 1)
+        self.assertTrue(c.compact())
+        self.assertEqual(self._count(), 1)
+        self.assertEqual(self._tree(), [".gitlab-ci.yml", "site/keep.html"])
+        self.assertFalse(c.compact())
+        self.assertEqual(self._client("b").get_page("keep.html")[0], b"k")
+
+    def test_verify_reports_live_protected_or_pending(self):
+        c = self._client()
+
+        class _Resp:
+            status = 200
+            def __init__(self, body): self._b = body
+            def read(self): return self._b
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        class _Opener:
+            def __init__(self, result): self.result = result
+            def open(self, url, timeout=0):
+                if isinstance(self.result, Exception):
+                    raise self.result
+                return self.result
+
+        import urllib.error
+        self.assertEqual(c.verify("p.html", expected=b"x", opener=_Opener(_Resp(b"x"))), "live")
+        redirect = urllib.error.HTTPError("u", 302, "Found", {}, None)
+        self.assertEqual(c.verify("p.html", opener=_Opener(redirect)), "protected")
+        self.assertEqual(c.verify("p.html", timeout=0, opener=_Opener(OSError("down"))), "pending")
+        self.assertEqual(c.verify("p.html", expected=b"x", timeout=0, opener=_Opener(_Resp(b"old"))), "pending")
 
 
 # --------------------------------------------------------------------- janitor

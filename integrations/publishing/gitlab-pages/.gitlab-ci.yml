@@ -1,0 +1,16 @@
+# Deploys the factory's pages. Lives on the dedicated pages branch, next to the site/ directory the
+# publishing client writes. A push to that branch runs this one job, which publishes site/.
+# The client seeds this file from its own copy; keep the two identical.
+pages-deploy:
+  stage: deploy
+  image: busybox:stable
+  script:
+    - test -s site/index.html || echo '<!doctype html><title>Pages</title>' > site/index.html
+    - echo "Publishing ${CI_PAGES_URL}"
+  pages:
+    publish: site
+  rules:
+    - if: $CI_COMMIT_BRANCH == "pages"
+  # Pages deployments are separate from job artifacts; artifacts of this job are not needed after.
+  artifacts:
+    expire_in: 1 day

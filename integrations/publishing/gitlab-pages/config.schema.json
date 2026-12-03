@@ -1,0 +1,37 @@
+{
+  "type": "object",
+  "required": [
+    "remote",
+    "baseUrl"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "remote": {
+      "type": "string",
+      "description": "Git remote of the GitLab project that hosts Pages (an https or ssh URL, or a path). Push access to the pages branch is required.",
+      "minLength": 1
+    },
+    "baseUrl": {
+      "type": "string",
+      "description": "URL the Pages site is served at, ending in /: https://<namespace>.gitlab.io/<project>/ or the project's custom domain.",
+      "pattern": "^https://.*/$"
+    },
+    "branch": {
+      "type": "string",
+      "description": "Dedicated branch the site is committed to. Must match the rule in the .gitlab-ci.yml on that branch.",
+      "default": "pages",
+      "minLength": 1
+    },
+    "workDir": {
+      "type": "string",
+      "description": "Local clone the client works in, or empty for a per-remote directory under ~/.cache/factory-pages. Keep it outside the bundle, which every render deletes.",
+      "default": ""
+    },
+    "visibility": {
+      "type": "string",
+      "enum": ["public", "members"],
+      "description": "Who may read the site: 'public' (anyone) or 'members' (Pages Access Control: signed-in project members). The skill checks the project's setting against this.",
+      "default": "members"
+    }
+  }
+}
