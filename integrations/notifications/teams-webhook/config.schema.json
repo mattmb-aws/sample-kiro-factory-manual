@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "required": [
+    "webhookEnv"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "webhookEnv": {
+      "type": "string",
+      "description": "Name of the environment variable that holds the webhook URL (for example TEAMS_FEED_WEBHOOK). The name only, never the URL itself."
+    }
+  }
+}
